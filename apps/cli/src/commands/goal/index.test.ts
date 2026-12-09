@@ -28,7 +28,6 @@ const { mockClient } = vi.hoisted(() => ({
       graph: { query: vi.fn() },
       resume: { mutate: vi.fn() },
       retireNodes: { mutate: vi.fn() },
-      setBudget: { mutate: vi.fn() },
       supervision: { query: vi.fn() },
       tick: { mutate: vi.fn() },
     },
@@ -117,55 +116,6 @@ describe('goal plan authentication', () => {
         operationId: 'op-1',
         token: 'turn-1',
         plan: { action: 'verify', reason: 'Ready' },
-      });
-      expect(other.mutate).not.toHaveBeenCalled();
-    },
-  );
-});
-
-describe('goal report authentication', () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    vi.mocked(console.log).mockRestore();
-  });
-
-  it.each(['hetero-operation', undefined])(
-    'routes %s credentials to the appropriate report endpoint',
-    async (purpose) => {
-      vi.clearAllMocks();
-      vi.stubEnv(
-        'LOBEHUB_JWT',
-        purpose
-          ? `header.${Buffer.from(JSON.stringify({ purpose })).toString('base64url')}.signature`
-          : undefined,
-      );
-      vi.stubEnv('LOBEHUB_OPERATION_ID', 'op-wrapup');
-      vi.spyOn(console, 'log').mockImplementation(() => {});
-      mockClient.goal.submitReport.mutate.mockResolvedValue({ data: {} });
-      mockClient.goal.submitOperationReport.mutate.mockResolvedValue({ data: {} });
-      await createProgram().parseAsync([
-        'node',
-        'test',
-        'goal',
-        'report',
-        'goal-1',
-        '--metadata-file',
-        'report.json',
-        '--content-file',
-        'report.md',
-      ]);
-      const [selected, other] =
-        purpose === 'hetero-operation'
-          ? [mockClient.goal.submitOperationReport, mockClient.goal.submitReport]
-          : [mockClient.goal.submitReport, mockClient.goal.submitOperationReport];
-      // The mocked readFile returns the same text for both files.
-      expect(selected.mutate).toHaveBeenCalledWith({
-        id: 'goal-1',
-        operationId: 'op-wrapup',
-        report: {
-          content: JSON.stringify({ action: 'verify', reason: 'Ready' }),
-          metadata: { action: 'verify', reason: 'Ready' },
-        },
       });
       expect(other.mutate).not.toHaveBeenCalled();
     },
@@ -749,43 +699,6 @@ describe('goal supervision command', () => {
     expect(mockClient.goal.supervision.query).toHaveBeenCalledWith({ id: 'goal-1' });
     expect(JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0]))).toEqual(data);
     expect(mockClient.goal.tick.mutate).not.toHaveBeenCalled();
-  });
-});
-
-describe('goal set-budget command', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.spyOn(log, 'info').mockImplementation(() => {});
-  });
-
-  it('edits the limits a goal was created with, so it can continue instead of being copied', async () => {
-    mockClient.goal.setBudget.mutate.mockResolvedValue({ message: 'Goal budget updated' });
-
-    await createProgram().parseAsync([
-      'node',
-      'test',
-      'goal',
-      'set-budget',
-      'goal-1',
-      '--max-manager-turns',
-      '60',
-      '--max-concurrent-tasks',
-      '1',
-      '--max-attempts-per-task',
-      '5',
-      '--max-steps-per-run',
-      'none',
-    ]);
-
-    expect(mockClient.goal.setBudget.mutate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'goal-1',
-        maxAttemptsPerTask: 5,
-        maxConcurrentTasks: 1,
-        maxManagerTurns: 60,
-        maxStepsPerRun: null,
-      }),
-    );
   });
 });
 

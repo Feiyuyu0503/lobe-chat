@@ -412,7 +412,7 @@ describe('GenerationBatchModel', () => {
     });
 
     it('should transform config imageUrls through FileService', async () => {
-      const [createdBatch] = await serverDB
+      await serverDB
         .insert(generationBatches)
         .values({
           ...testBatch,
@@ -431,7 +431,7 @@ describe('GenerationBatchModel', () => {
     });
 
     it('should transform single config imageUrl through FileService', async () => {
-      const [createdBatch] = await serverDB
+      await serverDB
         .insert(generationBatches)
         .values({
           ...testBatch,
@@ -451,7 +451,7 @@ describe('GenerationBatchModel', () => {
     });
 
     it('should transform both imageUrl and imageUrls when both are present', async () => {
-      const [createdBatch] = await serverDB
+      await serverDB
         .insert(generationBatches)
         .values({
           ...testBatch,
@@ -476,7 +476,7 @@ describe('GenerationBatchModel', () => {
     });
 
     it('should transform config endImageUrl through FileService', async () => {
-      const [createdBatch] = await serverDB
+      await serverDB
         .insert(generationBatches)
         .values({
           ...testBatch,
@@ -496,8 +496,29 @@ describe('GenerationBatchModel', () => {
       expect(mockGetFullFileUrl).toHaveBeenCalledWith('end-frame.jpg');
     });
 
+    it('should transform config referenceAudioUrl through FileService', async () => {
+      await serverDB
+        .insert(generationBatches)
+        .values({
+          ...testBatch,
+          userId,
+          config: { prompt: 'cover in jazz', referenceAudioUrl: 'music/reference.mp3' },
+        })
+        .returning();
+
+      const results = await generationBatchModel.queryGenerationBatchesByTopicIdWithGenerations(
+        testTopic.id,
+      );
+
+      expect(results[0].config).toEqual({
+        prompt: 'cover in jazz',
+        referenceAudioUrl: 'https://example.com/music/reference.mp3',
+      });
+      expect(mockGetFullFileUrl).toHaveBeenCalledWith('music/reference.mp3');
+    });
+
     it('should transform config with both imageUrl and endImageUrl through FileService', async () => {
-      const [createdBatch] = await serverDB
+      await serverDB
         .insert(generationBatches)
         .values({
           ...testBatch,
@@ -524,7 +545,7 @@ describe('GenerationBatchModel', () => {
     });
 
     it('should handle config without imageUrls', async () => {
-      const [createdBatch] = await serverDB
+      await serverDB
         .insert(generationBatches)
         .values({
           ...testBatch,
@@ -562,7 +583,26 @@ describe('GenerationBatchModel', () => {
   });
 
   describe('delete', () => {
-    it('should delete a generation batch and return batch data with thumbnail URLs', async () => {
+    it('returns undefined if a concurrent delete removes the batch after it was read', async () => {
+      const [batch] = await serverDB.insert(generationBatches).values(testBatch).returning();
+      const query = serverDB.query.generationBatches.findFirst.bind(
+        serverDB.query.generationBatches,
+      );
+      const spy = vi
+        .spyOn(serverDB.query.generationBatches, 'findFirst')
+        .mockImplementationOnce(async (...args) => {
+          const snapshot = await query(...args);
+          await serverDB.delete(generationBatches).where(eq(generationBatches.id, batch.id));
+          return snapshot;
+        });
+      try {
+        await expect(generationBatchModel.delete(batch.id)).resolves.toBeUndefined();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('should delete a generation batch and return batch data with its generations', async () => {
       const [createdBatch] = await serverDB
         .insert(generationBatches)
         .values({ ...testBatch, userId })
@@ -590,7 +630,15 @@ describe('GenerationBatchModel', () => {
         ...testBatch,
         userId,
       });
-      expect(result!.filesToDelete).toEqual(['asset-url.jpg', 'thumbnail-url.jpg']);
+      expect(result!.generations).toEqual([
+        {
+          asset: expect.objectContaining({
+            thumbnailUrl: 'thumbnail-url.jpg',
+            url: 'asset-url.jpg',
+          }),
+          fileId: null,
+        },
+      ]);
 
       // Verify batch was actually deleted from database
       const deletedBatch = await serverDB.query.generationBatches.findFirst({
@@ -599,7 +647,7 @@ describe('GenerationBatchModel', () => {
       expect(deletedBatch).toBeUndefined();
     });
 
-    it('should delete a video generation batch and collect all asset URLs', async () => {
+    it('should delete a video generation batch and return its full asset', async () => {
       const [createdBatch] = await serverDB
         .insert(generationBatches)
         .values({ ...testBatch, userId })
@@ -622,10 +670,16 @@ describe('GenerationBatchModel', () => {
       const result = await generationBatchModel.delete(createdBatch.id);
 
       expect(result).toBeDefined();
-      expect(result!.filesToDelete).toHaveLength(3);
-      expect(result!.filesToDelete).toContain('video.mp4');
-      expect(result!.filesToDelete).toContain('thumbnail.jpg');
-      expect(result!.filesToDelete).toContain('cover.jpg');
+      expect(result!.generations).toEqual([
+        {
+          asset: expect.objectContaining({
+            coverUrl: 'cover.jpg',
+            thumbnailUrl: 'thumbnail.jpg',
+            url: 'video.mp4',
+          }),
+          fileId: null,
+        },
+      ]);
 
       const deletedBatch = await serverDB.query.generationBatches.findFirst({
         where: eq(generationBatches.id, createdBatch.id),
@@ -633,7 +687,7 @@ describe('GenerationBatchModel', () => {
       expect(deletedBatch).toBeUndefined();
     });
 
-    it('should collect multiple thumbnail URLs from multiple generations', async () => {
+    it('should return every generation the batch took with it', async () => {
       const [createdBatch] = await serverDB
         .insert(generationBatches)
         .values({ ...testBatch, userId })
@@ -670,14 +724,16 @@ describe('GenerationBatchModel', () => {
       const result = await generationBatchModel.delete(createdBatch.id);
 
       expect(result).toBeDefined();
-      expect(result!.filesToDelete).toHaveLength(4);
-      expect(result!.filesToDelete).toContain('asset1.jpg');
-      expect(result!.filesToDelete).toContain('thumbnail1.jpg');
-      expect(result!.filesToDelete).toContain('asset2.jpg');
-      expect(result!.filesToDelete).toContain('thumbnail2.jpg');
+      expect(result!.generations).toHaveLength(2);
+      expect(result!.generations).toEqual(
+        expect.arrayContaining([
+          { asset: expect.objectContaining({ url: 'asset1.jpg' }), fileId: null },
+          { asset: expect.objectContaining({ url: 'asset2.jpg' }), fileId: null },
+        ]),
+      );
     });
 
-    it('should return empty thumbnail URLs when no generations have thumbnails', async () => {
+    it('should return no generations for an empty batch', async () => {
       const [createdBatch] = await serverDB
         .insert(generationBatches)
         .values({ ...testBatch, userId })
@@ -687,7 +743,7 @@ describe('GenerationBatchModel', () => {
 
       expect(result).toBeDefined();
       expect(result!.deletedBatch.id).toBe(createdBatch.id);
-      expect(result!.filesToDelete).toEqual([]);
+      expect(result!.generations).toEqual([]);
     });
 
     it('should return undefined when trying to delete non-existent batch', async () => {
@@ -783,7 +839,7 @@ describe('GenerationBatchModel', () => {
 
   describe('External service integration', () => {
     it('should call FileService with correct parameters', async () => {
-      const [createdBatch] = await serverDB
+      await serverDB
         .insert(generationBatches)
         .values({
           ...testBatch,
@@ -818,7 +874,7 @@ describe('GenerationBatchModel', () => {
     it('should handle FileService errors gracefully', async () => {
       mockGetFullFileUrl.mockRejectedValue(new Error('FileService error'));
 
-      const [createdBatch] = await serverDB
+      await serverDB
         .insert(generationBatches)
         .values({
           ...testBatch,
@@ -831,5 +887,42 @@ describe('GenerationBatchModel', () => {
         generationBatchModel.queryGenerationBatchesByTopicIdWithGenerations(testTopic.id),
       ).rejects.toThrow('FileService error');
     });
+  });
+});
+
+describe('GenerationBatchModel guards', () => {
+  it('rejects a batch for a topic the caller cannot see', async () => {
+    await serverDB
+      .insert(generationTopics)
+      .values({ id: 'guard-foreign-topic', title: 'Not yours', userId: otherUserId });
+
+    await expect(
+      generationBatchModel.create({ ...testBatch, generationTopicId: 'guard-foreign-topic' }),
+    ).rejects.toThrow('Generation topic not found');
+
+    const rows = await serverDB
+      .select()
+      .from(generationBatches)
+      .where(eq(generationBatches.generationTopicId, 'guard-foreign-topic'));
+    expect(rows).toEqual([]);
+  });
+
+  it('returns each generation asset as stored when deleting', async () => {
+    const batch = await generationBatchModel.create(testBatch);
+    await serverDB.insert(generations).values([
+      { asset: null, generationBatchId: batch.id, userId },
+      { asset: { coverUrl: 'cover-only.png', type: 'video' }, generationBatchId: batch.id, userId },
+    ]);
+
+    const result = await generationBatchModel.delete(batch.id);
+
+    expect(result?.deletedBatch.id).toBe(batch.id);
+    expect(result?.generations).toHaveLength(2);
+    expect(result?.generations).toEqual(
+      expect.arrayContaining([
+        { asset: null, fileId: null },
+        { asset: { coverUrl: 'cover-only.png', type: 'video' }, fileId: null },
+      ]),
+    );
   });
 });

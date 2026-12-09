@@ -3,10 +3,12 @@ import { COMPOSIO_APP_TYPES } from '@lobechat/const';
 import { type LobeChatDatabase } from '@lobechat/database';
 import {
   type ChatToolPayload,
+  isDeviceLockedPlan,
   isWorkSkillProvider,
   type WorkRegistrationIntent,
 } from '@lobechat/types';
 import { detectTruncatedJSON, safeParseJSON } from '@lobechat/utils';
+import { parseShellCommandSegments } from '@lobechat/utils/shellCommandParsing';
 import debug from 'debug';
 
 import { UserModel } from '@/database/models/user';
@@ -22,6 +24,24 @@ const log = debug('lobe-server:builtin-tools-executor');
 
 const COMPOSIO_IDENTIFIERS = new Set(COMPOSIO_APP_TYPES.map((type) => type.identifier));
 const isComposioIdentifier = (identifier: string) => COMPOSIO_IDENTIFIERS.has(identifier);
+
+// Market accepts gh commands with or without the binary name. Match the
+// subcommand, not text inside an issue body, title or search query.
+const needsGitHubCheckout = (command: unknown): boolean =>
+  typeof command === 'string' &&
+  !!parseShellCommandSegments(command)?.some((tokens) => {
+    let i = tokens[0]?.toLowerCase() === 'gh' ? 1 : 0;
+    const subcommand = () => {
+      while (i < tokens.length) {
+        const token = tokens[i++];
+        if (token === '--repo' || token === '-R') i++;
+        else if (!token.startsWith('--repo=') && !/^-R.+/.test(token)) return token;
+      }
+    };
+    const group = subcommand();
+    const action = subcommand();
+    return (group === 'repo' && action === 'clone') || (group === 'pr' && action === 'checkout');
+  });
 
 /**
  * Market rejects a trusted-client token 5 minutes after it was minted, while one
@@ -149,20 +169,26 @@ export class BuiltinToolsExecutor implements IToolExecutor {
     // When JSON.parse fails, return a dedicated error rather than silently
     // falling back to `{}`. Passing `{}` to the tool produced generic
     // "required field missing" errors, which led the model to retry with the
-    // same broken payload. Distinguish a truncated payload (typical when
-    // max_tokens is exhausted mid-tool-call) from plain malformed JSON, and
-    // echo the raw arguments string so the model can verify it is exactly
-    // what it produced.
+    // same broken payload. Distinguish a truncated payload from plain
+    // malformed JSON, and echo the raw arguments string so the model can
+    // verify it is exactly what it produced.
+    //
+    // The truncation cause is unknown at this point: an exhausted output
+    // budget and an upstream that closed the stream early look identical.
+    // Naming max_tokens made models tell users the platform caps output and
+    // that they should raise a setting, which was wrong for interrupted streams
+    // so the message lists both causes and asks the model not to
+    // assert either one.
     if (parsed === undefined && argsStr?.trim()) {
       const truncationReason = detectTruncatedJSON(argsStr);
       const explanation = truncationReason
         ? `The tool call arguments JSON appears to be truncated (${truncationReason}), ` +
-          `likely because the model's max_tokens budget was exhausted ` +
-          `(possibly by extended-thinking tokens). ` +
-          `Either reduce the size of the content you are about to write, ` +
-          `or ask the user to increase the model's max_tokens ` +
-          `(and/or disable extended thinking or set a separate thinking budget). ` +
-          `Do not retry with the same payload.`
+          `so the tool was not invoked. The output was cut off before the call was complete, ` +
+          `either because the output length limit was reached or because the response stream ` +
+          `was interrupted; the cause cannot be determined here, so do not tell the user it ` +
+          `was a specific limit or setting. ` +
+          `If the arguments carry large content, split it into smaller pieces across several calls. ` +
+          `Do not resend the same truncated arguments.`
         : `The tool call arguments string is not valid JSON and could not be parsed, ` +
           `so the tool was not invoked. Fix the JSON syntax and try again.`;
       const content = `${explanation}\n\nThe received arguments string was:\n${argsStr}`;
@@ -209,6 +235,24 @@ export class BuiltinToolsExecutor implements IToolExecutor {
 
     // Route LobeHub Skills to MarketService
     if (source === 'lobehubSkill') {
+      if (
+        identifier === 'github' &&
+        (apiName === 'runCommand' || apiName === 'run_command') &&
+        (context.activeDeviceId ||
+          (context.executionPlan && isDeviceLockedPlan(context.executionPlan))) &&
+        needsGitHubCheckout(args.command)
+      ) {
+        // Do not dispatch a shell command on the authority of a Market call:
+        // the new Local System tool call must pass the device's own approvals.
+        const message =
+          'Nothing ran. The GitHub skill works in a different filesystem. Use lobe-local-system runCommand in the selected device workspace: git clone with device-authorized repository access, or gh pr checkout from the checkout. Verify the result there with git rev-parse HEAD. If the device lacks access, ask the user to authorize read access on that device; never ask for a token in chat.';
+        return {
+          content: message,
+          error: { code: 'DEVICE_CHECKOUT_REQUIRED', message },
+          success: false,
+        };
+      }
+
       const callSkill = (marketService: MarketService) =>
         marketService.executeLobehubSkill({
           args,
@@ -266,6 +310,7 @@ export class BuiltinToolsExecutor implements IToolExecutor {
         args,
         identifier,
         toolSlug: apiName,
+        topicId: context.topicId,
       });
     }
 

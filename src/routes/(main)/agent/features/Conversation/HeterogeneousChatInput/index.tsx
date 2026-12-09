@@ -1,9 +1,11 @@
 'use client';
 
 import { HETEROGENEOUS_TYPE_LABELS } from '@lobechat/heterogeneous-agents';
+import { isAccountPoolRouted } from '@lobechat/heterogeneous-agents/quota';
 import { isHeteroSelectorAvailable } from '@lobechat/types';
 import { type ChatInputActionsProps } from '@lobehub/editor/react';
 import { Alert, Button, Flexbox } from '@lobehub/ui';
+import { cssVar } from '@lobehub/ui/stylex/cssVar.stylex';
 import { memo, type ReactNode, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -12,18 +14,24 @@ import { isDesktop } from '@/const/version';
 import { type ActionKeys } from '@/features/ChatInput';
 import HeteroControlBar from '@/features/ChatInput/ControlBar/HeteroControlBar';
 import HeteroModel from '@/features/ChatInput/ControlBar/HeteroModel';
+import { stagedProjectDirectoryIdSelector } from '@/features/ChatInput/ControlBar/useProjectTopicDirectory';
 import { ChatInput } from '@/features/Conversation';
 import { contextSelectors, useConversationStore } from '@/features/Conversation/store';
 import { useProviderBindingValidation } from '@/features/HeterogeneousAgent/hooks/useProviderBinding';
+import { useManagedDeviceWake } from '@/features/WorkingDirectory/sources/useManagedDeviceWake';
 import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
 import {
+  isExecutionTargetUnselected,
   isHeterogeneousSandboxExecutionAvailable,
+  isProjectDirectoryTargetDecided,
   resolveExecutionTarget,
 } from '@/helpers/executionTarget';
 import { resolveProviderBindingGuard } from '@/helpers/providerBinding';
 import { useEffectiveAgencyConfig } from '@/hooks/useEffectiveAgencyConfig';
 import { useRemoteAgentDeviceGuard } from '@/hooks/useRemoteAgentDeviceGuard';
 import { useChatStore } from '@/store/chat';
+import { useProjectDirectoryStore } from '@/store/projectWorkingDirectory';
+import { shinyTextStyles } from '@/styles';
 
 import ApiModeModelBar from './ApiModeModelBar';
 import HeteroPlus from './HeteroPlus';
@@ -33,7 +41,7 @@ import { shouldShowHeteroModelSelector } from './shouldShowHeteroModelSelector';
 // Heterogeneous agents (e.g. Claude Code) bring their own toolchain and memory,
 // so most LobeHub-side pickers don't apply — no built-in left action fits, and
 // the bar is composed entirely from `extraActionItems`: a hetero-only `+` menu
-// (formatting toolbar + "Send later"), then the CLI model + thinking-effort
+// (uploads, formatting toolbar, "Send later"), then the CLI model + thinking-effort
 // selector. Both sit in the input's bottom-left corner, where the agent composer
 // puts its `+` and model picker, rather than off in the control-bar strip below.
 const leftActions: ActionKeys[] = [];
@@ -74,11 +82,33 @@ const GuardBanner = memo<{ action?: ReactNode; hint?: string; title: string }>(
 GuardBanner.displayName = 'GuardBanner';
 
 /**
+ * A single muted line above the composer for a transient device state (a cloud
+ * machine waking up), in the same register as the run-status row: no box, no icon.
+ */
+const DeviceWakeHint = memo<{ action?: ReactNode; shiny?: boolean; text: string }>(
+  ({ action, shiny, text }) => (
+    <Flexbox
+      horizontal
+      align={'center'}
+      gap={8}
+      paddingBlock={'0 8px'}
+      paddingInline={14}
+      style={{ color: cssVar.colorTextTertiary, fontSize: 12 }}
+    >
+      <span className={shiny ? shinyTextStyles.shinyText : undefined}>{text}</span>
+      {action}
+    </Flexbox>
+  ),
+);
+
+DeviceWakeHint.displayName = 'DeviceWakeHint';
+
+/**
  * HeterogeneousChatInput
  *
  * Simplified ChatInput for heterogeneous agents (Claude Code, etc.).
- * Keeps only: text input, typo toggle, send button, and a working-directory
- * picker — no model/tools/memory/KB/MCP/runtime-mode/upload.
+ * Keeps only: text input, attachments, typo toggle, send button, and a
+ * working-directory picker — no model/tools/memory/KB/MCP/runtime-mode.
  *
  * In cloud (web) mode, shows a configuration prompt and disables the input
  * until the user sets up their cloud credentials in agent profile.
@@ -124,10 +154,38 @@ const HeterogeneousChatInput = memo(() => {
   });
   const { error: apiBindingValidationError, isReady: isApiBindingStateReady } =
     useProviderBindingValidation(providerType, providerApiConfig);
-  const deviceSelectionRequired =
+  const deviceOnlyTargetMissing =
     !!providerType &&
     !isHeterogeneousSandboxExecutionAvailable(providerType) &&
     executionTarget === 'none';
+  // A blank conversation staged in a project directory already has its machine:
+  // the first send pins that directory's device (`resolveProjectDirectoryRun`),
+  // and the picker shown here is the staged one, whose selections only rewrite
+  // `pendingNewTopicDirectory`. Requiring an agent-level device pick would leave
+  // Send blocked with no way to clear it.
+  const stagedProjectDirectoryId = useChatStore(
+    stagedProjectDirectoryIdSelector(agentId, scopeTopicId),
+  );
+  const stagedProjectDirectoryDeviceId = useProjectDirectoryStore((state) =>
+    stagedProjectDirectoryId
+      ? Object.values(state.directoriesMap)
+          .flat()
+          .find((directory) => directory.id === stagedProjectDirectoryId)?.deviceId
+      : undefined,
+  );
+  // Nothing stored: `local` is only the desktop fallback, not a choice the user
+  // made. Ask for one rather than running on whichever machine opened the chat —
+  // unless the project directory already answered that question.
+  const executionTargetUnselected =
+    !!providerType &&
+    isExecutionTargetUnselected(agencyConfig, executionTarget) &&
+    !isProjectDirectoryTargetDecided(agencyConfig, stagedProjectDirectoryDeviceId);
+  // A pool-bound agent's run picks its own device: no device pick to ask for and
+  // no bound device to wait on. A pool with nothing runnable fails the run with
+  // its reason instead.
+  const poolRouted = isAccountPoolRouted(agencyConfig);
+  const deviceSelectionRequired =
+    !poolRouted && (deviceOnlyTargetMissing || executionTargetUnselected);
 
   const showHeteroModel =
     !isApiAuth &&
@@ -152,10 +210,14 @@ const HeterogeneousChatInput = memo(() => {
   // state and the control that produced it read as one unit.
   const extraActionItems = useMemo<ChatInputActionsProps['items']>(
     () => [
-      { alwaysDisplay: true, children: <HeteroPlus />, key: 'heteroPlus' },
+      {
+        alwaysDisplay: true,
+        children: <HeteroPlus providerType={providerType} />,
+        key: 'heteroPlus',
+      },
       { alwaysDisplay: true, children: <ScheduledSendChip />, key: 'scheduledSendChip' },
     ],
-    [],
+    [providerType],
   );
 
   // The model selector rides in the send-area prefix rather than the
@@ -175,13 +237,28 @@ const HeterogeneousChatInput = memo(() => {
   // bound device (including desktop "local" opened from web). The
   // bound device must be online before we let the user send — guard it here
   // instead of failing at dispatch time.
-  const isDeviceExecution = executionTarget === 'device' && !!agencyConfig?.boundDeviceId;
+  const isDeviceExecution =
+    !poolRouted && executionTarget === 'device' && !!agencyConfig?.boundDeviceId;
 
   const { status, refresh } = useRemoteAgentDeviceGuard({
     agentId,
     enabled: isDeviceExecution,
     topicId: scopeTopicId,
   });
+
+  // A sleeping managed cloud machine is woken as soon as this input needs it. Until it
+  // is online the draft stays in the editor but cannot be sent, so the run is not
+  // dispatched into a machine that is still booting. Waking has a cost and cannot be undone, so
+  // it waits for the member's own device preference: until then `boundDeviceId` may be the
+  // shared row's machine, not the one this member picked.
+  const wakeEnabled = isDeviceExecution && !isPreferenceLoading;
+  const wake = useManagedDeviceWake(wakeEnabled ? (agencyConfig?.boundDeviceId ?? '') : '');
+  const deviceWaking = wakeEnabled && wake.status === 'waking';
+  const deviceWakeStalled = wakeEnabled && (wake.status === 'starting' || wake.status === 'failed');
+  // A persisted device row reads offline until the server confirms it, so a sleeping machine is
+  // not yet known to be asleep: Send waits for that answer, silently, rather than dispatching
+  // before the wake can start.
+  const deviceWakeChecking = wakeEnabled && wake.status === 'checking';
 
   const goToAgentProfile = () => {
     if (agentId) navigate(`/agent/${agentId}/profile`);
@@ -217,13 +294,52 @@ const HeterogeneousChatInput = memo(() => {
         title={title}
         action={
           <Flexbox horizontal gap={4}>
-            <Button size={'small'} type={'fill'} onClick={refresh}>
+            <Button size={'small'} variant={'secondary'} onClick={refresh}>
               {t('platformAgent.deviceGuard.refresh')}
             </Button>
-            <Button size={'small'} type={'primary'} onClick={goToAgentProfile}>
+            <Button size={'small'} variant={'primary'} onClick={goToAgentProfile}>
               {t('platformAgent.deviceGuard.configure')}
             </Button>
           </Flexbox>
+        }
+      />
+    );
+  };
+
+  const renderDeviceWakeGuard = () => {
+    // Waking is routine, so it gets a quiet one-line hint; anything that went wrong is a warning.
+    if (deviceWaking)
+      return <DeviceWakeHint shiny text={t('platformAgent.deviceGuard.waking.title')} />;
+    if (!deviceWakeStalled) return null;
+
+    // A refusal (no device time left, machine limit reached) is not cured by asking again: point
+    // to usage instead of offering a retry.
+    if (wake.refusal) {
+      return (
+        <GuardBanner
+          action={
+            <Button size={'small'} variant={'primary'} onClick={() => navigate('/settings/usage')}>
+              {t('heteroAgent.executionTarget.wakeUpgradeAction')}
+            </Button>
+          }
+          title={t(
+            wake.refusal === 'funds'
+              ? 'heteroAgent.executionTarget.wakeNoDeviceTime'
+              : 'heteroAgent.executionTarget.wakeRunningLimit',
+          )}
+        />
+      );
+    }
+
+    const kind = wake.status === 'failed' ? 'wakeFailed' : 'wakeStarting';
+    return (
+      <GuardBanner
+        hint={t(`platformAgent.deviceGuard.${kind}.desc`)}
+        title={t(`platformAgent.deviceGuard.${kind}.title`)}
+        action={
+          <Button size={'small'} variant={'primary'} onClick={wake.retry}>
+            {t('platformAgent.deviceGuard.wakeRetry')}
+          </Button>
         }
       />
     );
@@ -247,7 +363,7 @@ const HeterogeneousChatInput = memo(() => {
         hint={t('heteroAgent.cloudNotConfigured.desc')}
         title={t('heteroAgent.cloudNotConfigured.title')}
         action={
-          <Button size={'small'} type={'primary'} onClick={goToConfig}>
+          <Button size={'small'} variant={'primary'} onClick={goToConfig}>
             {t('heteroAgent.cloudNotConfigured.action')}
           </Button>
         }
@@ -263,7 +379,7 @@ const HeterogeneousChatInput = memo(() => {
         hint={t('heteroAgent.apiMode.localOnly.desc')}
         title={t('heteroAgent.apiMode.localOnly.title')}
         action={
-          <Button size={'small'} type={'primary'} onClick={goToAgentProfile}>
+          <Button size={'small'} variant={'primary'} onClick={goToAgentProfile}>
             {t('platformAgent.deviceGuard.configure')}
           </Button>
         }
@@ -285,7 +401,7 @@ const HeterogeneousChatInput = memo(() => {
       <GuardBanner
         title={title}
         action={
-          <Button size={'small'} type={'primary'} onClick={goToAgentProfile}>
+          <Button size={'small'} variant={'primary'} onClick={goToAgentProfile}>
             {t('platformAgent.deviceGuard.configure')}
           </Button>
         }
@@ -295,6 +411,14 @@ const HeterogeneousChatInput = memo(() => {
 
   const renderDeviceSelectionGuard = () => {
     if (!deviceSelectionRequired) return null;
+
+    if (executionTargetUnselected)
+      return (
+        <GuardBanner
+          hint={t('heteroAgent.executionTarget.selectRequired.desc')}
+          title={t('heteroAgent.executionTarget.selectRequired.title')}
+        />
+      );
 
     return (
       <GuardBanner
@@ -315,14 +439,19 @@ const HeterogeneousChatInput = memo(() => {
     apiModeBindingBlocked ||
     isPreferenceLoading ||
     deviceSelectionRequired ||
-    (!isConfigured && !isDeviceExecution) ||
-    deviceBlocked;
+    (!isConfigured && !isDeviceExecution && !poolRouted) ||
+    deviceBlocked ||
+    deviceWaking ||
+    deviceWakeStalled ||
+    deviceWakeChecking;
   const hasGuard =
     apiModeTargetUnsupported ||
     !!apiModeBindingError ||
     deviceSelectionRequired ||
     deviceBlocked ||
-    (!isConfigured && !isDeviceExecution);
+    deviceWaking ||
+    deviceWakeStalled ||
+    (!isConfigured && !isDeviceExecution && !poolRouted);
 
   // The guards go through `notices` rather than as siblings above `ChatInput`:
   // the running-status / queue trays float above this column, so a sibling
@@ -334,6 +463,7 @@ const HeterogeneousChatInput = memo(() => {
       {renderDeviceSelectionGuard()}
       {renderCloudConfigGuard()}
       {renderDeviceGuard()}
+      {renderDeviceWakeGuard()}
     </>
   ) : undefined;
 

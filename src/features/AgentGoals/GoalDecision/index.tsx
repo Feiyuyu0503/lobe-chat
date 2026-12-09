@@ -2,24 +2,17 @@
 
 import { GOAL_BATCH_BREAK_OPTION, GOAL_BATCH_RELEASE_OPTION } from '@lobechat/const/goal';
 import type { GoalDecisionOption } from '@lobechat/types';
-import {
-  Avatar,
-  Center,
-  createStaticStyles,
-  cssVar,
-  Flexbox,
-  Icon,
-  Text,
-  toast,
-} from '@lobehub/ui';
+import { Center, createStaticStyles, cssVar, Flexbox, Icon, Text, toast } from '@lobehub/ui';
 import { MonitorCog } from 'lucide-react';
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import AgentAvatar from '@/components/AgentAvatar';
 import { useAgentDisplayMeta } from '@/features/AgentTasks/shared/useAgentDisplayMeta';
 import ClarificationQuestions, {
   type ClarificationAnswer,
 } from '@/features/ClarificationQuestions';
+import { densityVars } from '@/styles/densityVars';
 
 import {
   type CoordinatorGateKind,
@@ -86,9 +79,11 @@ export const GoalDecisionAsker = ({
           <Icon icon={MonitorCog} size={size * 0.58} />
         </Center>
       ) : (
-        <Avatar
+        <AgentAvatar
+          agentId={agentId}
           avatar={meta?.avatar}
           background={meta?.backgroundColor}
+          name={meta?.title}
           shape={'circle'}
           size={size}
           style={{ flex: 'none' }}
@@ -110,9 +105,26 @@ export const GoalDecisionAsker = ({
 
 /** The coordinator's own answers, in the reader's words, and what each one does. */
 export const useGateOptionCopy = () => {
-  const { t } = useTranslation('chat');
-  return useMemo(
-    () => ({
+  const { i18n, t } = useTranslation('chat');
+  return useMemo(() => {
+    const alsoRetiresList = (option: GoalDecisionOption) =>
+      option.alsoRetires?.length
+        ? new Intl.ListFormat(i18n.language).format(
+            option.alsoRetires.map(({ title }) =>
+              t('goalProcess.decision.effect.quotedTask', { title }),
+            ),
+          )
+        : undefined;
+    return {
+      /**
+       * What an option the main Agent wrote also does to dependent tasks. Its
+       * own description is the Agent's words; the cascade is the coordinator's,
+       * so it is added here rather than trusted to the Agent to mention.
+       */
+      cascade: (option: GoalDecisionOption) => {
+        const tasks = alsoRetiresList(option);
+        return tasks ? t('goalProcess.decision.effect.alsoRetires', { tasks }) : undefined;
+      },
       describe: (
         option: GoalDecisionOption,
         category: GoalGateCategory,
@@ -127,8 +139,11 @@ export const useGateOptionCopy = () => {
               : t('goalProcess.decision.effect.retry');
           }
           case 'retire': {
-            return terminalAcceptance
-              ? t('goalProcess.decision.effect.abandonAcceptance')
+            if (terminalAcceptance) return t('goalProcess.decision.effect.abandonAcceptance');
+            // Dependents leave with it, or they would wait forever on it.
+            const tasks = alsoRetiresList(option);
+            return tasks
+              ? t('goalProcess.decision.effect.retireWithDependents', { tasks })
               : t('goalProcess.decision.effect.retire');
           }
           case 'fail': {
@@ -161,9 +176,8 @@ export const useGateOptionCopy = () => {
         const key = gateOptionLabelKey(option, category === 'machine' ? 'fixSetup' : gateKind);
         return key ? t(key as any) : option.label;
       },
-    }),
-    [t],
-  );
+    };
+  }, [i18n.language, t]);
 };
 
 const contextStyles = createStaticStyles(({ css, cssVar }) => ({
@@ -172,7 +186,7 @@ const contextStyles = createStaticStyles(({ css, cssVar }) => ({
     grid-template-columns: max-content 1fr;
     gap: 8px 16px;
 
-    padding-block: 12px;
+    padding-block: ${densityVars.contentGap};
     padding-inline: 14px;
     border-radius: ${cssVar.borderRadiusLG};
 
@@ -331,6 +345,7 @@ const GoalDecisionCase = ({
     return [
       toGateQuestion(decision, {
         basis: basisText,
+        cascade: optionCopy.cascade,
         describe: (option) => optionCopy.describe(option, category, gateKind),
         label: (option) => optionCopy.label(option, category, gateKind),
         question: questionText,

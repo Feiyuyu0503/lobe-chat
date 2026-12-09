@@ -248,7 +248,7 @@ describe('login command', () => {
     });
   });
 
-  it('should clear existing gateway when logging into a different server', async () => {
+  it("keeps the old server's gateway with it when logging into a different server", async () => {
     vi.mocked(loadSettings).mockReturnValueOnce({
       gatewayUrl: 'https://gateway.example.com',
       serverUrl: 'https://old.example.com',
@@ -260,7 +260,26 @@ describe('login command', () => {
     const program = createProgram();
     await runLoginAndAdvanceTimers(program, ['--server', 'https://new.example.com/']);
 
-    expect(saveSettings).toHaveBeenCalledWith({ serverUrl: 'https://new.example.com' });
+    // Bound to the old server, so the new login never connects to it.
+    expect(saveSettings).toHaveBeenCalledWith({
+      deviceGatewayUrls: { 'https://old.example.com': 'https://gateway.example.com' },
+      serverUrl: 'https://new.example.com',
+    });
+  });
+
+  it('keeps a gateway saved with official cloud for official cloud when logging in elsewhere', async () => {
+    vi.mocked(loadSettings).mockReturnValueOnce({ gatewayUrl: 'http://localhost:8788' });
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(deviceAuthResponse())
+      .mockResolvedValueOnce(tokenSuccessResponse());
+
+    const program = createProgram();
+    await runLoginAndAdvanceTimers(program, ['--server', 'https://new.example.com/']);
+
+    expect(saveSettings).toHaveBeenCalledWith({
+      deviceGatewayUrls: { 'https://app.lobehub.com': 'http://localhost:8788' },
+      serverUrl: 'https://new.example.com',
+    });
   });
 
   it('should strip trailing slash from server URL', async () => {
@@ -388,6 +407,52 @@ describe('login command', () => {
 
     expect(log.error).toHaveBeenCalledWith(expect.stringContaining('expired'));
     expect(exitSpy).toHaveBeenCalledWith(1);
+  });
+
+  describe('--pair', () => {
+    it('redeems the pairing code at the token endpoint without opening a browser', async () => {
+      vi.mocked(fetch).mockResolvedValueOnce(tokenSuccessResponse());
+
+      const program = createProgram();
+      await runLoginAndAdvanceTimers(program, ['--pair', ' pair-code-123 ']);
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const [url, init] = vi.mocked(fetch).mock.calls[0]!;
+      expect(url).toBe('https://app.lobehub.com/oidc/token');
+      const body = new URLSearchParams(String((init as RequestInit).body));
+      expect(body.get('device_code')).toBe('pair-code-123');
+      expect(body.get('grant_type')).toBe('urn:ietf:params:oauth:grant-type:device_code');
+      expect(log.info).not.toHaveBeenCalledWith(expect.stringContaining('Open this URL'));
+      expect(saveCredentials).toHaveBeenCalledWith(
+        expect.objectContaining({ accessToken: 'new-token', refreshToken: 'refresh-tok' }),
+      );
+      expect(log.info).toHaveBeenCalledWith(expect.stringContaining('Login successful'));
+    });
+
+    it('reports a used or unknown pairing code', async () => {
+      vi.mocked(fetch).mockResolvedValueOnce(
+        tokenErrorResponse('invalid_grant', 'grant request is invalid'),
+      );
+
+      const program = createProgram();
+      await runLoginAndAdvanceTimers(program, ['--pair', 'used-code']);
+
+      expect(log.error).toHaveBeenCalledWith(
+        expect.stringContaining('Pairing code is invalid or already used'),
+      );
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(saveCredentials).not.toHaveBeenCalled();
+    });
+
+    it('reports an expired pairing code', async () => {
+      vi.mocked(fetch).mockResolvedValueOnce(tokenErrorResponse('expired_token'));
+
+      const program = createProgram();
+      await runLoginAndAdvanceTimers(program, ['--pair', 'old-code']);
+
+      expect(log.error).toHaveBeenCalledWith(expect.stringContaining('Pairing code expired'));
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    });
   });
 
   it('should resolve Windows executable via PATHEXT', () => {

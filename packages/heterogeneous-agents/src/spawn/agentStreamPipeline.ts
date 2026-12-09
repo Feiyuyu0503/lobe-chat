@@ -1,7 +1,9 @@
 import type { AgentStreamEvent } from '@lobechat/agent-gateway-client';
 
+import { CodexFileChangeTracker } from '../adapters/codex/fileChangeTracker';
+import { createCodexImageOutputReader } from '../adapters/codex/imageOutputs';
+import { createAdapter } from '../adapters/registry';
 import { rewriteImagePlaceholders, type UploadedImageOutcome } from '../imageEcho';
-import { createAdapter } from '../registry';
 import type {
   AgentEventAdapter,
   HeterogeneousAgentEvent,
@@ -9,8 +11,6 @@ import type {
   PostRunUsageOptions,
   UsageData,
 } from '../types';
-import { CodexFileChangeTracker } from './codexFileChangeTracker';
-import { createCodexImageOutputReader } from './codexImageOutputs';
 import { readImageDimensions } from './imageDimensions';
 import { JsonlStreamProcessor } from './jsonlProcessor';
 import { readPostRunUsage } from './postRunUsage';
@@ -32,6 +32,8 @@ export type UploadHeterogeneousImage = (image: {
 }) => Promise<{ fileId: string; url: string } | undefined>;
 
 export interface AgentStreamPipelineOptions {
+  /** Adapter to use instead of the registered one for `agentType`. */
+  adapter?: AgentEventAdapter;
   /** Agent type key (e.g. `claude-code`, `codex`). */
   agentType: string;
   /** Working directory used to resolve relative file paths emitted by CLI tools. */
@@ -80,7 +82,7 @@ export class AgentStreamPipeline {
   private queuedEvents: AgentStreamEvent[] = [];
 
   constructor(options: AgentStreamPipelineOptions) {
-    this.adapter = createAdapter(options.agentType);
+    this.adapter = options.adapter ?? createAdapter(options.agentType);
     this.agentType = options.agentType;
     this.readCodexImages = createCodexImageOutputReader({
       env: options.env ?? process.env,
@@ -180,6 +182,10 @@ export class AgentStreamPipeline {
    */
   validateCompletion(): AgentStreamEvent[] {
     return this.toStreamEvents(this.adapter.validateCompletion?.() ?? []);
+  }
+
+  resolveExitCode(code: number | null): number | null {
+    return this.adapter.resolveExitCode?.(code) ?? code;
   }
 
   private async processPayloads(payloads: unknown[]): Promise<AgentStreamEvent[]> {

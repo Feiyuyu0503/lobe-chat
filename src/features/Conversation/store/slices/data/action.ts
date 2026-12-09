@@ -3,9 +3,17 @@ import { type ConversationContext, type UIChatMessage } from '@lobechat/types';
 import debug from 'debug';
 import { type StateCreator } from 'zustand/vanilla';
 
+import { messageService } from '@/services/message';
 import { useChatStore } from '@/store/chat';
+import { messageStateSelectors } from '@/store/chat/slices/message/selectors/messageState';
+import { type ChatStore } from '@/store/chat/store';
 import { messageMapKey } from '@/store/chat/utils/messageMapKey';
 
+import { hoistCompressedGroups } from '../../../ChatList/utils/compressedGroupOrder';
+import {
+  findCompressedGroupToPage,
+  getCompressedHistoryNextUntilId,
+} from '../../../ChatList/utils/compressedHistory';
 import { type Store as ConversationStore } from '../../action';
 import { type State } from '../../initialState';
 import { isSameConversationContext } from '../../utils/contextGuard';
@@ -16,6 +24,28 @@ import { stabilizeReferences } from './stabilizeReferences';
 
 const log = debug('lobe-render:features:Conversation');
 
+type PageSide = 'earlier' | 'later';
+
+const PAGE_SIDES = {
+  earlier: {
+    error: 'earlierMessagesError',
+    load: (...args) => useChatStore.getState().loadEarlierMessages(...args),
+    loading: 'isLoadingEarlierMessages',
+  },
+  later: {
+    error: 'laterMessagesError',
+    load: (...args) => useChatStore.getState().loadLaterMessages(...args),
+    loading: 'isLoadingLaterMessages',
+  },
+} satisfies Record<
+  PageSide,
+  {
+    error: keyof State;
+    load: ChatStore['loadEarlierMessages'];
+    loading: keyof State;
+  }
+>;
+
 /**
  * The conversation's rows as the chat store holds them: `dbMessages` is the
  * bucket itself, `displayMessages` its parsed list pinned to the previous
@@ -25,7 +55,7 @@ export const chatTranscriptState = (
   context: ConversationContext,
   skipFetch: boolean | undefined,
   previousDisplayMessages: UIChatMessage[],
-): Pick<State, 'dbMessages' | 'displayMessages' | 'messagesInit'> => {
+): Pick<State, 'dbMessages' | 'displayMessages' | 'hasLaterMessages' | 'messagesInit'> => {
   const chat = useChatStore.getState();
   const bucket = messageMapKey(context);
   const rows = chat.dbMessagesMap[bucket];
@@ -36,6 +66,7 @@ export const chatTranscriptState = (
   return {
     dbMessages: rows ?? [],
     displayMessages: stabilizeReferences(previousDisplayMessages, parsed ?? []),
+    hasLaterMessages: messageStateSelectors.hasLaterMessages(context)(chat),
     // An absent bucket is "not loaded yet"; `[]` is a loaded, empty transcript.
     // A conversation that never syncs has nothing to wait for.
     messagesInit: !!rows || !!skipFetch,
@@ -56,10 +87,20 @@ export interface DataAction {
    * Dispatch message updates for optimistic UI updates
    * This method updates the frontend state without persisting to database
    */
-  internal_dispatchMessage: (payload: MessageDispatch) => void;
+  internal_dispatchMessage: (
+    payload: MessageDispatch,
+    options?: { creationOrigin?: 'client' | 'server' },
+  ) => void;
 
   /** Mirror the chat store bucket of the current context into this store. */
   internal_syncChatTranscript: () => void;
+
+  /**
+   * Page one compression group's older members on request: a later group's
+   * unloaded members sit mid-transcript, where reaching the top never pages
+   * them. Same loading and error state as `loadEarlierMessages`.
+   */
+  loadCompressedGroupHistory: (groupId: string, options?: { retry?: boolean }) => Promise<void>;
 
   /**
    * Load one round-aligned page of history older than the server's
@@ -71,8 +112,20 @@ export interface DataAction {
    * error row. While that error stands, gesture-driven calls no-op so scrolling
    * does not silently re-fire a failing request; pass `{ retry: true }` from the
    * explicit Retry action to try again.
+   *
+   * Once the transcript has no older page left and its oldest row is a
+   * compression group with unloaded members, the same call pages those
+   * members instead (`compressedHistoryPages`), so scrolling up keeps going
+   * through the original conversation the group compressed.
    */
   loadEarlierMessages: (options?: { retry?: boolean }) => Promise<void>;
+
+  /**
+   * Load the rounds after a forward transcript's loaded pages and append them.
+   * Same contract as `loadEarlierMessages`, with its failure kept in
+   * `laterMessagesError`.
+   */
+  loadLaterMessages: (options?: { retry?: boolean }) => Promise<void>;
 
   /**
    * Replace all messages with new data
@@ -117,8 +170,114 @@ export const dataSlice: StateCreator<
       action,
     );
 
+  /** Resolves whether a transcript page was requested. */
+  const loadPage = async (side: PageSide, options?: { retry?: boolean }): Promise<boolean> => {
+    const { context, transcriptSource } = get();
+    if (transcriptSource !== 'chat') return false;
+    const { error: errorKey, load, loading } = PAGE_SIDES[side];
+    if (get()[errorKey] !== undefined && !options?.retry) return false;
+
+    const { error, started } = await load(context, {
+      onStart: () =>
+        set({ [errorKey]: undefined, [loading]: true }, false, `${side}Messages/start`),
+    });
+    if (!started) return false;
+    get().internal_syncChatTranscript();
+
+    // The flag is conversation-wide state: after a context switch it belongs
+    // to the new conversation (reset by createEphemeralResetState), so a
+    // late settle from the previous one must not clear it.
+    if (!isSameConversationContext(context, get().context)) return true;
+    set({ [errorKey]: error ?? undefined, [loading]: false }, false, `${side}Messages/end`);
+    return true;
+  };
+
+  /**
+   * Bumped per member-page request: a response that is no longer the latest
+   * (the reader left the topic and came back, and paged again) is dropped,
+   * since the context check alone cannot tell the two visits apart.
+   */
+  let compressedHistoryRequest = 0;
+
+  /**
+   * Page one compression group's older members: `groupId`, or the oldest row
+   * when it is a group (see `loadEarlierMessages`).
+   */
+  const loadCompressedHistory = async (options?: { retry?: boolean }, groupId?: string) => {
+    const { compressedHistoryPages, context, displayMessages, transcriptSource } = get();
+    // Share views read through share-authorized endpoints; the member page is owner-only.
+    if (transcriptSource !== 'chat' || !context.topicId) return;
+    if (context.agentShareId || context.topicShareId) return;
+    if (get().isLoadingEarlierMessages) return;
+    // A gap's failure stays with its group, so the gap (not the top of the
+    // list, which pages the oldest group) is where the reader retries it.
+    const failed = groupId
+      ? get().compressedHistoryError?.groupId === groupId
+      : get().earlierMessagesError !== undefined;
+    if (failed && !options?.retry) return;
+
+    const group = groupId ? displayMessages.find((message) => message.id === groupId) : undefined;
+    const target = groupId
+      ? group && {
+          group,
+          untilId: getCompressedHistoryNextUntilId(group, compressedHistoryPages[groupId]),
+        }
+      : findCompressedGroupToPage(hoistCompressedGroups(displayMessages), compressedHistoryPages);
+    if (!target?.untilId) return;
+
+    const targetId = target.group.id;
+    const request = ++compressedHistoryRequest;
+    set(
+      {
+        ...(groupId ? { compressedHistoryError: undefined } : { earlierMessagesError: undefined }),
+        isLoadingEarlierMessages: true,
+      },
+      false,
+      'compressedHistory/start',
+    );
+    try {
+      const page = await messageService.getCompressedGroupMembers({
+        groupId: targetId,
+        topicId: context.topicId,
+        untilId: target.untilId,
+      });
+      if (request !== compressedHistoryRequest) return;
+      if (!isSameConversationContext(context, get().context)) return;
+
+      const previous = get().compressedHistoryPages[targetId];
+      set(
+        {
+          compressedHistoryPages: {
+            ...get().compressedHistoryPages,
+            [targetId]: {
+              messages: [...page.messages, ...(previous?.messages ?? [])],
+              nextUntilId: page.nextUntilId,
+            },
+          },
+          isLoadingEarlierMessages: false,
+        },
+        false,
+        'compressedHistory/end',
+      );
+    } catch (error) {
+      if (request !== compressedHistoryRequest) return;
+      if (!isSameConversationContext(context, get().context)) return;
+      log('[loadCompressedHistory] failed | group=%s | %O', targetId, error);
+      set(
+        {
+          ...(groupId
+            ? { compressedHistoryError: { error, groupId } }
+            : { earlierMessagesError: error }),
+          isLoadingEarlierMessages: false,
+        },
+        false,
+        'compressedHistory/error',
+      );
+    }
+  };
+
   return {
-    internal_dispatchMessage: (payload) => {
+    internal_dispatchMessage: (payload, options) => {
       const { context, transcriptSource } = get();
 
       log(
@@ -149,7 +308,9 @@ export const dataSlice: StateCreator<
       }
 
       if (transcriptSource === 'chat') {
-        useChatStore.getState().internal_dispatchMessage(payload, { conversationContext: context });
+        useChatStore
+          .getState()
+          .internal_dispatchMessage(payload, { conversationContext: context }, options);
         // Read the write back now, whether or not a mounted mirror subscribes.
         get().internal_syncChatTranscript();
         return;
@@ -169,37 +330,24 @@ export const dataSlice: StateCreator<
       if (
         next.dbMessages === state.dbMessages &&
         next.displayMessages === state.displayMessages &&
+        next.hasLaterMessages === state.hasLaterMessages &&
         next.messagesInit === state.messagesInit
       )
         return;
       set(next, false, 'syncChatTranscript');
     },
 
+    loadCompressedGroupHistory: async (groupId, options) => {
+      await loadCompressedHistory(options, groupId);
+    },
+
     loadEarlierMessages: async (options) => {
-      const { context, transcriptSource } = get();
-      if (transcriptSource !== 'chat') return;
-      if (get().earlierMessagesError !== undefined && !options?.retry) return;
+      if (await loadPage('earlier', options)) return;
+      await loadCompressedHistory(options);
+    },
 
-      const { error, started } = await useChatStore.getState().loadEarlierMessages(context, {
-        onStart: () =>
-          set(
-            { earlierMessagesError: undefined, isLoadingEarlierMessages: true },
-            false,
-            'loadEarlierMessages/start',
-          ),
-      });
-      if (!started) return;
-      get().internal_syncChatTranscript();
-
-      // The flag is conversation-wide state: after a context switch it belongs
-      // to the new conversation (reset by createEphemeralResetState), so a
-      // late settle from the previous one must not clear it.
-      if (!isSameConversationContext(context, get().context)) return;
-      set(
-        { earlierMessagesError: error ?? undefined, isLoadingEarlierMessages: false },
-        false,
-        'loadEarlierMessages/end',
-      );
+    loadLaterMessages: async (options) => {
+      await loadPage('later', options);
     },
 
     replaceMessages: (messages, options) => {

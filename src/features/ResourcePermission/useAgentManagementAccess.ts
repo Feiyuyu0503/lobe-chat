@@ -16,14 +16,19 @@ import { userProfileSelectors } from '@/store/user/selectors';
  * ordinary members use the Agent's member-selection policy even when General
  * access grants them edit capability.
  */
-export const useAgentManagementAccess = (agentId?: string) => {
-  const agent = useAgentStore((s) =>
+export const useAgentManagementAccess = (
+  agentId?: string,
+  /** The agent's row when the caller already holds it (e.g. a project's members) and the store may not. */
+  agentRow?: { visibility?: string | null; workspaceId?: string | null },
+) => {
+  const storedAgent = useAgentStore((s) =>
     agentId ? agentByIdSelectors.getAgentById(agentId)(s) : undefined,
   );
+  const agent = storedAgent ?? agentRow;
   const isAgentLoading = !!agentId && !agent;
   const isPublicWorkspaceAgent = !!agent?.workspaceId && agent.visibility !== 'private';
   const { allowed: canEditContent } = usePermission('edit_own_content');
-  const { canManageResource, isAccessResolved, isLoading } = useResourceAccess(
+  const { canManageResource, isAccessConfirmed, isAccessResolved } = useResourceAccess(
     'agent',
     isPublicWorkspaceAgent ? agentId : undefined,
   );
@@ -31,8 +36,10 @@ export const useAgentManagementAccess = (agentId?: string) => {
   const canManageAgent =
     !isAgentLoading &&
     (!isPublicWorkspaceAgent || (isAccessResolved && canEditContent && canManageResource));
+  // A persisted record may predate a downgrade: the manager-vs-member answer
+  // published below waits for this session's server answer.
   const isAccessLoading =
-    isAgentLoading || (isPublicWorkspaceAgent && (isLoading || !isAccessResolved));
+    isAgentLoading || (isPublicWorkspaceAgent && (!isAccessResolved || !isAccessConfirmed));
 
   // Publish every resolved answer for the runtime resolvers (store actions
   // can't run this hook) so send/regenerate route with the same

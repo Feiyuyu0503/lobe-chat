@@ -1,6 +1,23 @@
 import { type UIChatMessage } from '@lobechat/types';
 
+import { type CompressedHistoryPage } from '../../../ChatList/utils/compressedHistory';
+
 export interface DataState {
+  /**
+   * A later group's member page, requested from its gap row, failed. Kept
+   * apart from `earlierMessagesError` so the gap shows the failure and
+   * retries that group, while the top-of-list row keeps paging the oldest one.
+   */
+  compressedHistoryError?: { error: unknown; groupId: string };
+
+  /**
+   * Older members of compression groups loaded on scroll, past the newest
+   * slice the group node carries, keyed by group id. Kept apart from the
+   * transcript rows so a head refetch (which returns the node with only its
+   * newest slice again) does not drop history the reader already paged in.
+   */
+  compressedHistoryPages: Record<string, CompressedHistoryPage>;
+
   /**
    * Raw messages from DB (before parsing)
    * Order is preserved from database fetch
@@ -21,10 +38,26 @@ export interface DataState {
   earlierMessagesError?: unknown;
 
   /**
+   * A forward transcript has rounds after its loaded pages, mirrored from the
+   * chat store's paging with the rows.
+   */
+  hasLaterMessages: boolean;
+
+  /**
    * A round-cursor fetch for history older than the server's newest-first
    * window is in flight. Drives the top-of-list loading hint.
    */
   isLoadingEarlierMessages: boolean;
+
+  /** A forward transcript's next page is in flight. Drives the end-of-list loading row. */
+  isLoadingLaterMessages: boolean;
+
+  /**
+   * The last forward page fetch failed. Drives the inline error row with Retry
+   * after the last message; cleared when a retry starts and on conversation
+   * switch.
+   */
+  laterMessagesError?: unknown;
 
   /**
    * Whether messages have been initialized
@@ -52,9 +85,12 @@ export interface DataState {
 }
 
 export const dataInitialState: DataState = {
+  compressedHistoryPages: {},
   dbMessages: [],
   displayMessages: [],
+  hasLaterMessages: false,
   isLoadingEarlierMessages: false,
+  isLoadingLaterMessages: false,
   messagesInit: false,
   transcriptSource: 'chat',
 };
